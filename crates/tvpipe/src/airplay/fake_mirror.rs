@@ -70,6 +70,9 @@ pub struct Behaviour {
     pub refuse_session_setup: Option<u16>,
     /// Close the data connection after this many video packets.
     pub close_after_packets: Option<usize>,
+    /// With `close_after_packets`: only the first this many data
+    /// connections (0: every one).
+    pub close_only_first: usize,
     /// Ask for retransmission of audio seq 1..2 after this many packets.
     pub nack_after: Option<usize>,
     /// Close the control connection instead of answering TEARDOWN.
@@ -106,6 +109,10 @@ pub struct Behaviour {
     /// decoder-maximum pixels and `maxFPS` (default: the dev Apple TV's
     /// 1280x720, 3840x2160 max, 60 fps).
     pub display: Display,
+    /// End this many sessions that have no video yet, like an Apple TV
+    /// that was asleep as it finishes waking: the control connection is
+    /// closed instead of answering the video SETUP.
+    pub end_idle_sessions: usize,
 }
 
 /// A display in `/info` (`displays[0]`).
@@ -131,6 +138,7 @@ impl Default for Behaviour {
         Behaviour {
             refuse_session_setup: None,
             close_after_packets: None,
+            close_only_first: 0,
             nack_after: Some(5),
             teardown_eof: false,
             force_keyframe: false,
@@ -145,6 +153,7 @@ impl Default for Behaviour {
             fairplay_bit: false,
             manufacturer: None,
             display: Display::default(),
+            end_idle_sessions: 0,
         }
     }
 }
@@ -169,6 +178,10 @@ struct Ctx {
     refusing: AtomicBool,
     /// Requests until then go unanswered (`deaf_after_ptp`).
     deaf_until: Mutex<Option<Instant>>,
+    /// Sessions ended before their video so far (`end_idle_sessions`).
+    idle_ends: AtomicUsize,
+    /// Data connections accepted so far (`close_only_first`).
+    data_conns: AtomicUsize,
 }
 
 impl Ctx {
@@ -196,6 +209,8 @@ impl FakeMirror {
             generation: AtomicUsize::new(0),
             refusing: AtomicBool::new(false),
             deaf_until: Mutex::new(None),
+            idle_ends: AtomicUsize::new(0),
+            data_conns: AtomicUsize::new(0),
         });
         let accept = ctx.clone();
         thread::spawn(move || {
@@ -324,6 +339,13 @@ fn serve(stream: TcpStream, ctx: &Arc<Ctx>) -> crate::error::Result<()> {
         {
             continue;
         }
+        if req.method == "SETUP"
+            && is_video_setup(&req)
+            && ctx.idle_ends.load(Ordering::Acquire) < ctx.behaviour.end_idle_sessions
+        {
+            ctx.idle_ends.fetch_add(1, Ordering::AcqRel);
+            return Ok(()); // the session is over: the connection closes
+        }
         let mut resp = handle(&req, ctx);
         if ctx.behaviour.no_timing_headers
             || (ctx.behaviour.no_setup_timing_headers && req.method == "SETUP")
@@ -341,6 +363,18 @@ fn serve(stream: TcpStream, ctx: &Arc<Ctx>) -> crate::error::Result<()> {
             }
         }
     }
+}
+
+/// A SETUP for the video stream (type 110).
+fn is_video_setup(req: &Request) -> bool {
+    Plist::from_bytes(&req.body).is_ok_and(|b| {
+        b.get("streams")
+            .and_then(Plist::as_array)
+            .and_then(|a| a.first())
+            .and_then(|s| s.get("type"))
+            .and_then(Plist::as_i128)
+            == Some(110)
+    })
 }
 
 fn handle(req: &Request, ctx: &Arc<Ctx>) -> Response {
@@ -523,6 +557,10 @@ fn data_server(ctx: &Arc<Ctx>, stream_id: u64, shk: [u8; 16]) -> u16 {
     let generation = ctx.generation.load(Ordering::Acquire);
     thread::spawn(move || {
         let Ok((mut s, _)) = l.accept() else { return };
+        let nth = ctx.data_conns.fetch_add(1, Ordering::AcqRel);
+        let close_after = ctx.behaviour.close_after_packets.filter(|_| {
+            ctx.behaviour.close_only_first == 0 || nth < ctx.behaviour.close_only_first
+        });
         if ctx.behaviour.stall_data {
             while !ctx.close_data.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(20));
@@ -554,9 +592,7 @@ fn data_server(ctx: &Arc<Ctx>, stream_id: u64, shk: [u8; 16]) -> u16 {
                 }
                 return;
             }
-            if ctx.close_data.load(Ordering::Acquire)
-                || ctx.behaviour.close_after_packets.is_some_and(|c| n >= c)
-            {
+            if ctx.close_data.load(Ordering::Acquire) || close_after.is_some_and(|c| n >= c) {
                 return; // drops the socket: the sender sees EOF
             }
             match s.read(&mut chunk) {

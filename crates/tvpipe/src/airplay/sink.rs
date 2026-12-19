@@ -822,6 +822,10 @@ pub struct MirrorSink<S: ControlStream> {
     clock: Option<SessionClock>,
     /// [`MirrorOptions::feedback_timeout`].
     feedback_timeout: Duration,
+    /// [`MirrorOptions::early_end`].
+    early_end: Duration,
+    /// When the video started (`start`).
+    video_since: Option<Instant>,
     stopped: bool,
 }
 
@@ -900,6 +904,8 @@ impl<S: ControlStream> MirrorSink<S> {
                 last_answer: Mutex::new(Instant::now()),
             }),
             feedback_timeout: opts.feedback_timeout,
+            early_end: opts.early_end,
+            video_since: None,
             media: None,
             clock: None,
             stopped: false,
@@ -1099,6 +1105,7 @@ impl<S: ControlStream> MirrorSink<S> {
             data_sock: data,
             threads,
         });
+        self.video_since = Some(Instant::now());
         Ok(())
     }
 
@@ -1307,6 +1314,16 @@ impl<S: ControlStream> Sink for MirrorSink<S> {
         // The receiver ending the session wins over the errors closing
         // its connections causes.
         if self.shared.finished.load(Ordering::Acquire) {
+            // So soon after the video started, it was not someone
+            // stopping mirroring but the receiver dropping the session
+            // (an Apple TV that was asleep, as it finishes waking):
+            // a loss, for `--reconnect` to connect again.
+            if let Some(t) = self.video_since.filter(|t| t.elapsed() < self.early_end) {
+                return Err(Error::closed(format!(
+                    "airplay: the receiver ended the session {:.1} s after the video started",
+                    t.elapsed().as_secs_f64()
+                )));
+            }
             return Ok(SinkStatus::Finished);
         }
         if let Some(e) = self.shared.take_failure() {
@@ -1764,13 +1781,19 @@ mod tests {
         }
     }
 
+    /// Someone stops mirroring (`early_end` off: the fake closes the
+    /// data connection a moment in).
     #[test]
     fn receiver_closing_data_finishes() {
         let fake = FakeMirror::start(Behaviour {
             close_after_packets: Some(3),
             ..Behaviour::default()
         });
-        let mut sink = connect(&fake, &MirrorOptions::default());
+        let opts = MirrorOptions {
+            early_end: Duration::ZERO,
+            ..MirrorOptions::default()
+        };
+        let mut sink = connect(&fake, &opts);
         sink.start(&video_info(), None).unwrap();
         let (_, sps, pps) = avcc();
         let mut end = None;
@@ -1786,6 +1809,23 @@ mod tests {
         }
         assert_eq!(end, Some(SinkStatus::Finished));
         sink.stop().unwrap();
+    }
+
+    /// The receiver closes the data connection within `early_end` of the
+    /// video starting (an Apple TV that was asleep, finishing waking): a
+    /// lost connection (`Closed`), for `--reconnect`, not the end.
+    #[test]
+    fn receiver_closing_data_early_is_a_loss() {
+        let fake = FakeMirror::start(Behaviour {
+            close_after_packets: Some(3),
+            ..Behaviour::default()
+        });
+        let mut sink = connect(&fake, &MirrorOptions::default());
+        sink.start(&video_info(), None).unwrap();
+        let e = push_until_end(&mut sink).unwrap_err();
+        assert_eq!(e.kind(), crate::error::ErrorKind::Closed, "{e}");
+        assert!(e.to_string().contains("after the video started"), "{e}");
+        let _ = sink.stop();
     }
 
     /// Pushes video until `push` says something other than Accepted or
