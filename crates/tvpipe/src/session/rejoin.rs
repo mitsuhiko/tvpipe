@@ -363,9 +363,24 @@ impl Sink for Rejoining {
         let State::Live { sink, .. } = &mut self.state else {
             return Err(Error::protocol("rejoin: start after a loss"));
         };
-        sink.start(video, audio)?;
-        self.media = Some((video.clone(), audio.cloned()));
-        Ok(())
+        match sink.start(video, audio) {
+            Ok(()) => {
+                self.media = Some((video.clone(), audio.cloned()));
+                Ok(())
+            }
+            // The receiver ended the session while it waited for the
+            // stream: an Apple TV that was asleep does that as it
+            // finishes waking, a few seconds in, and a page or an encoder
+            // can take that long to deliver the first frame (the sinks
+            // connect first, to learn the receivers' limits). Connect it
+            // again now that the stream exists.
+            Err(e) if is_loss(&e) => {
+                self.media = Some((video.clone(), audio.cloned()));
+                self.lose(e);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn push(&mut self, frame: &EncodedFrame) -> Result<SinkStatus> {

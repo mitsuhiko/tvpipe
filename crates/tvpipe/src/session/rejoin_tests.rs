@@ -185,8 +185,23 @@ type Limits = HashMap<SocketAddr, Option<usize>>;
 /// Connects Cast targets with the real sink, AirPlay ones to the fake at
 /// that address; logs every sink into `book`.
 fn connector(book: &Arc<Book>, mirrors: Vec<Arc<FakeMirror>>, limits: Limits) -> rejoin::Connect {
+    connector_with(book, mirrors, limits, None)
+}
+
+/// `connector`, with the AirPlay sinks' `early_end` set.
+fn connector_with(
+    book: &Arc<Book>,
+    mirrors: Vec<Arc<FakeMirror>>,
+    limits: Limits,
+    early_end: Option<Duration>,
+) -> rejoin::Connect {
     let book = book.clone();
     Arc::new(move |t: &Target, c: &CastOptions, m: &MirrorOptions| {
+        let mut m = m.clone();
+        if let Some(d) = early_end {
+            m.early_end = d;
+        }
+        let m = &m;
         let (name, addr) = match t {
             Target::Cast { name, addr } | Target::AirPlay { name, addr, .. } => {
                 (name.clone(), *addr)
@@ -576,7 +591,8 @@ fn airplay_receiver_vanishes_and_rejoins() {
 }
 
 /// The Apple TV user stops mirroring (the receiver closes the stream):
-/// not reconnected; the Cast TV streams on.
+/// not reconnected; the Cast TV streams on. (`early_end` off: the fake
+/// stops after a fraction of a second.)
 #[test]
 fn airplay_receiver_ending_mirroring_is_not_reconnected() {
     let fake = Arc::new(FakeMirror::start(Behaviour {
@@ -589,10 +605,11 @@ fn airplay_receiver_ending_mirroring_is_not_reconnected() {
     let r = rejoin(
         Duration::from_secs(20),
         resolver(&Names::default()),
-        connector(
+        connector_with(
             &book,
             vec![fake.clone()],
             Limits::from([(rx.addr, Some(60))]),
+            Some(Duration::ZERO),
         ),
     );
     let airplay = format!("airplay:{}", fake.addr);
@@ -602,4 +619,78 @@ fn airplay_receiver_ending_mirroring_is_not_reconnected() {
     let n = book.frames(&cast_name).len();
     assert!((30..=60).contains(&n), "{n}");
     rx.shutdown();
+}
+
+/// An Apple TV that was asleep ends a session that has no video yet as it
+/// finishes waking, a few seconds in; the sender connects first, and a
+/// page or an encoder can take that long to deliver the first frame. The
+/// video SETUP finds the control connection closed: that is a loss, not
+/// the user ending mirroring, so the receiver is connected again at once,
+/// now that the stream exists, and gets it from a keyframe.
+#[test]
+fn airplay_receiver_ending_the_session_before_video_is_reconnected() {
+    let fake = Arc::new(FakeMirror::start(Behaviour {
+        end_idle_sessions: 1,
+        nack_after: None,
+        ..Behaviour::default()
+    }));
+    let book = Arc::new(Book::default());
+    let r = rejoin(
+        Duration::from_secs(20),
+        resolver(&Names::default()),
+        connector(
+            &book,
+            vec![fake.clone()],
+            Limits::from([(fake.addr, Some(20))]),
+        ),
+    );
+    let airplay = format!("airplay:{}", fake.addr);
+    play(pattern_opts(&[&airplay]), &r).unwrap();
+    let name = fake.addr.to_string();
+    assert_eq!(book.connects_to(&name), [fake.addr, fake.addr]);
+    let frames = book.frames(&name);
+    assert_eq!(frames.len(), 20);
+    assert!(
+        frames.iter().all(|e| e.conn == 1),
+        "all on the second session"
+    );
+    assert!(frames[0].key, "the second session starts at a keyframe");
+    let rec = fake.rec();
+    let first = rec.video.iter().find(|p| p.kind == 0).unwrap();
+    assert!(first.idr);
+}
+
+/// An Apple TV that was asleep can also drop the session just after the
+/// video started (when the first frames came quickly): it closes the
+/// video connection, as when someone stops mirroring, but within
+/// `early_end` of the start that is a loss, reconnected at once.
+#[test]
+fn airplay_receiver_ending_the_session_just_after_the_video_started_is_reconnected() {
+    let fake = Arc::new(FakeMirror::start(Behaviour {
+        close_after_packets: Some(5),
+        close_only_first: 1,
+        nack_after: None,
+        ..Behaviour::default()
+    }));
+    let book = Arc::new(Book::default());
+    let r = rejoin(
+        Duration::from_secs(20),
+        resolver(&Names::default()),
+        connector(
+            &book,
+            vec![fake.clone()],
+            Limits::from([(fake.addr, Some(20))]),
+        ),
+    );
+    let airplay = format!("airplay:{}", fake.addr);
+    play(pattern_opts(&[&airplay]), &r).unwrap();
+    let name = fake.addr.to_string();
+    assert_eq!(book.connects_to(&name), [fake.addr, fake.addr]);
+    let second: Vec<_> = book
+        .frames(&name)
+        .into_iter()
+        .filter(|e| e.conn == 1)
+        .collect();
+    assert_eq!(second.len(), 20);
+    assert!(second[0].key, "the second session starts at a keyframe");
 }
